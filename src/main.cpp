@@ -40,6 +40,7 @@ extern "C"
 #include "diskio.h"
 #include "emmc.h"
 #include "picmdhd.h"
+<<<<<<< HEAD
 #include "ntpclient.h"
 #include "wifi_sdio.h"
 #include "brcm_chip.h"
@@ -47,6 +48,12 @@ extern "C"
 #include "bcdc.h"
 #include "wpa2.h"
 #include "wifi_data_link.h"
+=======
+#include "looptiming.h"
+#if PICMD_LOOP_DIAGNOSTICS && !defined(RPI3)
+#error PICMD_LOOP_DIAGNOSTICS currently supports the Pi 3 timer path only
+#endif
+>>>>>>> 06c4baa906bbe8524591ecc52e0fd7ee26f0c48b
 #include "scsi.h"
 #include "screen.h"
 #include "filebrowser.h"
@@ -470,6 +477,10 @@ static void UpdateLCDLamps(void)
 #if not defined(EXPERIMENTALZERO)
 	static u8 oldLamps = 0xff;
 	static bool oldPower = false;
+	static u32 oldSrqEdges = 0;
+	static u32 lastSrqTime = 0;
+	static bool srqSeen = false;
+	static bool oldFastSerial = false;
 
 	if (!screenLCD || !options.GetCMDHDLcdLamps())
 		return;
@@ -478,14 +489,35 @@ static void UpdateLCDLamps(void)
 	{
 		oldPower = false;
 		oldLamps = 0xff;		// force a redraw when emulation next starts
+		srqSeen = false;
 		return;
 	}
 
+	// The real front panel has no fast serial lamp, and this panel is
+	// monochrome - a lit lamp is inverse video, so there is no second colour
+	// to give it. It shows in the ACTIVE lamp's name instead: FAST while SRQ
+	// is moving, the ordinary ACTIVE when it is not. Held for half a second
+	// after the last edge, because the edges arrive in bursts and an
+	// unlatched indicator would never be visible. This function is called
+	// from UpdateScreen() as fast as core 0 goes round, so the hold is timed
+	// rather than counted. Unsigned subtraction handles the 1MHz timer's
+	// ~71 minute wrap.
+	u32 srqEdges = IEC_Bus::GetSRQInEdges() + IEC_Bus::GetSRQOutEdges();
+	u32 now = read32(ARM_SYSTIMER_CLO);
+	if (srqEdges != oldSrqEdges)
+	{
+		oldSrqEdges = srqEdges;
+		lastSrqTime = now;
+		srqSeen = true;
+	}
+	bool fastSerial = srqSeen && (u32)(now - lastSrqTime) < 500000;
+
 	u8 lamps = piCMDHD.LEDs;
-	if (lamps == oldLamps && oldPower)
+	if (lamps == oldLamps && oldPower && fastSerial == oldFastSerial)
 		return;
 	oldLamps = lamps;
 	oldPower = true;
+	oldFastSerial = fastSerial;
 
 	u32 fontHeight = screenLCD->GetFontHeight();
 	u32 rows = screenLCD->Height() / fontHeight;
@@ -510,7 +542,10 @@ static void UpdateLCDLamps(void)
 	on[6] = piCMDHD.IsGeosLEDOn();
 
 	wide[0] = "POWER";   narrow[0] = "PWR";
-	wide[1] = "ACTIVE";  narrow[1] = "ACT";
+	// "ACT FAST" is exactly the eight columns of the wide field, "FAST" the
+	// four of the narrow one, so neither layout has to move.
+	wide[1] = fastSerial ? "ACT FAST" : "ACTIVE";
+	narrow[1] = fastSerial ? "FAST" : "ACT";
 	wide[2] = "ERROR";   narrow[2] = "ERR";
 	wide[3] = "WR PROT"; narrow[3] = "WP";
 	                     narrow[4] = "D8";
@@ -927,16 +962,18 @@ EmulatingMode BeginEmulating(FileBrowser* fileBrowser, const char* filenameForIc
 
 	if (imagePath && imagePath[0])
 	{
+		fileBrowser->ShowMountStatus("Mounting", filenameForIcon);
 		bool readOnly = fileBrowser->SelectedDHDReadOnly();
 		if (piCMDHD.Insert(imagePath, readOnly))
 		{
 			fileBrowser->DisplayDHDInfo(imagePath, piCMDHD.imagesize, filenameForIcon);
-			fileBrowser->ShowRomName();
 			return EMULATING_CMDHD;
 		}
 		DEBUG_LOG("Failed to attach %s\r\n", imagePath);
 	}
 	fileBrowser->ClearSelections();
+	fileBrowser->RefeshDisplay();
+	fileBrowser->ShowMountStatus("Mount failed", filenameForIcon, false);
 	inputMappings->WaitForClearButtons();
 	return IEC_COMMANDS;
 }
@@ -969,21 +1006,12 @@ static void ServiceIECWhileCardBusy(void)
 void CheckAutoMountImage(EXIT_TYPE reset_reason , FileBrowser* fileBrowser)
 {
 	const char* autoMountImageName = options.GetAutoMountImageName();
-	if (autoMountImageName[0] != 0)
+	// An empty option selects the first image at startup. Eject must remain
+	// in the browser until the user explicitly selects another image.
+	if (reset_reason == EXIT_UNKNOWN || reset_reason == EXIT_AUTOLOAD ||
+		(reset_reason == EXIT_RESET && autoMountImageName[0] != 0))
 	{
-		switch (reset_reason)
-		{
-			case EXIT_UNKNOWN:
-			case EXIT_AUTOLOAD:
-			case EXIT_RESET:
-				fileBrowser->SelectAutoMountImage(autoMountImageName);
-			break;
-			case EXIT_CD:
-			case EXIT_KEYBOARD:
-			break;
-			default:
-			break;
-		}
+		fileBrowser->SelectAutoMountImage(autoMountImageName);
 	}
 }
 
@@ -1016,6 +1044,8 @@ EXIT_TYPE EmulateCMDHD(FileBrowser* fileBrowser)
 	static const u32 FLUSH_IDLE_LOOPS = 500000;			// ~0.5s at this loop's 1MHz
 	static const u32 FLUSH_MAX_LOOPS = 32000000;		// ~32s
 	u32 lastAccessCount = 0;
+	static const u32 SLOW_TICK_EVERY = 256;
+	u32 slowTick = 0;
 	u32 quietLoops = 0;
 	u32 flushAfterLoops = FLUSH_IDLE_LOOPS;
 
@@ -1039,6 +1069,11 @@ EXIT_TYPE EmulateCMDHD(FileBrowser* fileBrowser)
 	piCMDHD.Reset();	// will call IEC_Bus::Reset();
 
 	IEC_Bus::LetSRQBePulledHigh();
+	IEC_Bus::ResetSRQActivity();	// count only this emulation session
+
+#if PICMD_LOOP_DIAGNOSTICS
+	cmdLoopTiming.Reset();
+#endif
 
 
 #if defined(RPI2)
@@ -1049,122 +1084,141 @@ EXIT_TYPE EmulateCMDHD(FileBrowser* fileBrowser)
 
 	while (exitReason == EXIT_UNKNOWN)
 	{
+#if PICMD_LOOP_DIAGNOSTICS
+		const u16 timingPC = piCMDHD.m65c02.GetPC();
+		bool timingHousekeeping = false;
+#endif
 		IEC_Bus::ReadEmulationModeCMDHD();
 
 		// The CMD HD's 65C02 runs at 2MHz; two CPU cycles per 1MHz loop.
 		for (int cycle2MHz = 0; cycle2MHz < 2; ++cycle2MHz)
 		{
+			if (PICMD_SECOND_SAMPLE && !PICMD_PORT_READ_SAMPLE && cycle2MHz)
+				IEC_Bus::ReadBusInputsCMDHD();
 			piCMDHD.m65c02.Step();
 			piCMDHD.Update();
 		}
 
 		IEC_Bus::RefreshOutsCMDHD();	// Now output all outputs.
 
-		IEC_Bus::OutputLED = piCMDHD.IsActivityLEDOn();
+		// Mechanical inputs and housekeeping do not need a 1 MHz cadence.
+		// Button debounce uses real timestamps; only the virtual holds use cycles.
+		if ((++slowTick & (SLOW_TICK_EVERY - 1)) == 0)
+		{
+#if PICMD_LOOP_DIAGNOSTICS
+			timingHousekeeping = true;
+#endif
+			piCMDHD.SlowTick(SLOW_TICK_EVERY * 2);
+			IEC_Bus::OutputLED = piCMDHD.IsActivityLEDOn();
 #if defined(RPI3)
-		if (IEC_Bus::OutputLED ^ oldLED)
-		{
-			SetACTLed(IEC_Bus::OutputLED);
-			oldLED = IEC_Bus::OutputLED;
-		}
+			if (IEC_Bus::OutputLED ^ oldLED)
+			{
+				SetACTLed(IEC_Bus::OutputLED);
+				oldLED = IEC_Bus::OutputLED;
+			}
 #endif
 
-		// Push cached writes to the card only once nothing has touched the disk
-		// and ATN has been released for a while. Any SD access freezes the
-		// emulated CPU - 35ms has been measured - and while it is frozen the
-		// drive cannot acknowledge ATN, so the computer decides it has gone
-		// away. Doing this on a timer instead landed it between SCSI commands,
-		// which is the worst possible moment.
-		{
-			u32 accessCount = ScsiImage::AccessCounter();
-			if (accessCount != lastAccessCount || IEC_Bus::IsAtnAsserted())
+			// Push cached writes to the card only once nothing has touched the disk
+			// and ATN has been released for a while. Any SD access freezes the
+			// emulated CPU - 35ms has been measured - and while it is frozen the
+			// drive cannot acknowledge ATN, so the computer decides it has gone
+			// away. Doing this on a timer instead landed it between SCSI commands,
+			// which is the worst possible moment.
 			{
-				lastAccessCount = accessCount;
-				quietLoops = 0;
-			}
-			else if (++quietLoops >= flushAfterLoops)
-			{
-				quietLoops = 0;
-
-				// Idle window - safe to touch the card.
-				//
-				// Back off when it will not take the data. A card that is full
-				// or failing fails every time, and retrying twice a second
-				// freezes the emulated CPU for the length of each attempt, so
-				// the drive drops off the bus over and over for a write that
-				// is never going to land. Doubling up to a ceiling keeps the
-				// retries going without making the fault worse than the
-				// original problem.
-				if (ScsiImage::FlushAll() != 0)
+				u32 accessCount = ScsiImage::AccessCounter();
+				if (accessCount != lastAccessCount || IEC_Bus::IsAtnAsserted())
 				{
-					flushAfterLoops <<= 1;
-					if (flushAfterLoops > FLUSH_MAX_LOOPS)
-						flushAfterLoops = FLUSH_MAX_LOOPS;
+					lastAccessCount = accessCount;
+					quietLoops = 0;
 				}
-				else
+				else if ((quietLoops += SLOW_TICK_EVERY) >= flushAfterLoops)
 				{
-					flushAfterLoops = FLUSH_IDLE_LOOPS;
+					quietLoops = 0;
+
+					// Idle window - safe to touch the card.
+					//
+					// Back off when it will not take the data. A card that is full
+					// or failing fails every time, and retrying twice a second
+					// freezes the emulated CPU for the length of each attempt, so
+					// the drive drops off the bus over and over for a write that
+					// is never going to land. Doubling up to a ceiling keeps the
+					// retries going without making the fault worse than the
+					// original problem.
+					ScsiImage::FlushResult result = ScsiImage::FlushIdle(IEC_Bus::IsAtnAsserted);
+					if (result == ScsiImage::FLUSH_ERROR)
+					{
+						flushAfterLoops <<= 1;
+						if (flushAfterLoops > FLUSH_MAX_LOOPS)
+							flushAfterLoops = FLUSH_MAX_LOOPS;
+					}
+					else
+					{
+						flushAfterLoops = FLUSH_IDLE_LOOPS;
+						if (result == ScsiImage::FLUSH_MORE)
+							quietLoops = flushAfterLoops;
+					}
 				}
 			}
-		}
 
-		IEC_Bus::ReadGPIOUserInput();
+			IEC_Bus::ReadGPIOUserInput();
 
-		// SWAP 8, SWAP 9 and WRITE PROTECT are momentary, just like the real
-		// front panel; HDOS samples them and decides what they mean.
-		if (buttonSwap8 < 5) piCMDHD.SetSwap8Button(IEC_Bus::GetInputButton(buttonSwap8));
-		if (buttonSwap9 < 5) piCMDHD.SetSwap9Button(IEC_Bus::GetInputButton(buttonSwap9));
-		if (buttonWP < 5) piCMDHD.SetWPButton(IEC_Bus::GetInputButton(buttonWP));
+			// SWAP 8, SWAP 9 and WRITE PROTECT are momentary, just like the real
+			// front panel; HDOS samples them and decides what they mean.
+			if (buttonSwap8 < 5) piCMDHD.SetSwap8Button(IEC_Bus::GetInputButton(buttonSwap8));
+			if (buttonSwap9 < 5) piCMDHD.SetSwap9Button(IEC_Bus::GetInputButton(buttonSwap9));
+			if (buttonWP < 5) piCMDHD.SetWPButton(IEC_Bus::GetInputButton(buttonWP));
 
-		// RESET fires when the button is released, so that holding one of the
-		// other buttons down while tapping RESET reproduces the real drive's
-		// start up configuration combinations.
-		if (buttonReset < 5)
-		{
-			bool resetButtonNow = IEC_Bus::GetInputButton(buttonReset);
-			if (resetButtonPrev && !resetButtonNow)
+			// RESET fires when the button is released, so that holding one of the
+			// other buttons down while tapping RESET reproduces the real drive's
+			// start up configuration combinations.
+			if (buttonReset < 5)
 			{
-				piCMDHD.Reset();
-				resetCount = 0;
+				bool resetButtonNow = IEC_Bus::GetInputButton(buttonReset);
+				if (resetButtonPrev && !resetButtonNow)
+				{
+					piCMDHD.Reset();
+					resetCount = 0;
 #if defined(RPI2)
-				asm volatile ("mrc p15,0,%0,c9,c13,0" : "=r" (ctBefore));
+					asm volatile ("mrc p15,0,%0,c9,c13,0" : "=r" (ctBefore));
 #else
-				ctBefore = read32(ARM_SYSTIMER_CLO);
+					ctBefore = read32(ARM_SYSTIMER_CLO);
 #endif
-				resetButtonPrev = false;
-				continue;
+					resetButtonPrev = false;
+					continue;
+				}
+				resetButtonPrev = resetButtonNow;
 			}
-			resetButtonPrev = resetButtonNow;
-		}
 
-		// Other core will check the uart (as it is slow) (could enable uart irqs - will they execute on this core?)
+			// Other core will check the uart (as it is slow) (could enable uart irqs - will they execute on this core?)
 #if not defined(EXPERIMENTALZERO)
-		inputMappings->CheckKeyboardEmulationMode(0, 0);
+			inputMappings->CheckKeyboardEmulationMode(0, 0);
 #endif
 
-		// Note: we deliberately do not use CheckButtonsEmulationMode()/Exit()
-		// here as those map the browser's buttons onto disk swapping and would
-		// steal the CMD HD's front panel buttons.
-		bool exitEmulation = false;
-		if (buttonExit < 5)
-		{
-			bool exitButtonNow = IEC_Bus::GetInputButton(buttonExit);
-			if (exitButtonPrev && !exitButtonNow)
-				exitEmulation = true;
-			exitButtonPrev = exitButtonNow;
-		}
+			// Note: we deliberately do not use CheckButtonsEmulationMode()/Exit()
+			// here as those map the browser's buttons onto disk swapping and would
+			// steal the CMD HD's front panel buttons.
+			bool exitEmulation = false;
+			if (buttonExit < 5)
+			{
+				bool exitButtonNow = IEC_Bus::GetInputButton(buttonExit);
+				if (exitButtonPrev && !exitButtonNow)
+					exitEmulation = true;
+				exitButtonPrev = exitButtonNow;
+			}
 #if not defined(EXPERIMENTALZERO)
-		exitEmulation |= inputMappings->KeyboardEscape();
+			exitEmulation |= inputMappings->KeyboardEscape();
 #endif
-		bool exitDoAutoLoad = inputMappings->AutoLoad();
+			bool exitDoAutoLoad = inputMappings->AutoLoad();
 
-		if (exitEmulation || exitDoAutoLoad)
-		{
-			if (exitEmulation)
-				exitReason = EXIT_KEYBOARD;
-			if (exitDoAutoLoad)
-				exitReason = EXIT_AUTOLOAD;
-		}
+			if (exitEmulation || exitDoAutoLoad)
+			{
+				if (exitEmulation)
+					exitReason = EXIT_KEYBOARD;
+				if (exitDoAutoLoad)
+					exitReason = EXIT_AUTOLOAD;
+			}
+
+		} // slow tick; IEC reset detection still runs every microsecond
 
 		// A reset on the IEC bus resets the drive but, unlike a floppy drive
 		// in a caddy workflow, a hard drive stays attached; keep emulating.
@@ -1204,6 +1258,9 @@ EXIT_TYPE EmulateCMDHD(FileBrowser* fileBrowser)
 				//DEBUG_LOG("!");
 			}
 		} while (ctAfter == ctBefore);
+#endif
+#if PICMD_LOOP_DIAGNOSTICS
+		cmdLoopTiming.Observe(ctBefore, ctAfter, timingHousekeeping, timingPC);
 #endif
 		ctBefore = ctAfter;
 	}
@@ -1246,7 +1303,6 @@ void emulator()
 			fileBrowserSelectedName = 0;
 			fileBrowser->ClearSelections();
 
-			fileBrowser->RefeshDisplay(); // Just redisplay the current folder.
 #if not defined(EXPERIMENTALZERO)
 			core0RefreshingScreen.Release();
 #endif
@@ -1255,8 +1311,22 @@ void emulator()
 #if not defined(EXPERIMENTALZERO)
 			inputMappings->SetKeyboardBrowseLCDScreen(screenLCD && options.KeyboardBrowseLCDScreen());
 #endif
+<<<<<<< HEAD
 
+=======
+>>>>>>> 06c4baa906bbe8524591ecc52e0fd7ee26f0c48b
 			CheckAutoMountImage(exitReason, fileBrowser);
+			bool autoSelected = fileBrowser->SelectionsMade();
+			if (autoSelected)
+			{
+				emulating = BeginEmulating(fileBrowser, fileBrowser->LastSelectionName());
+			}
+			else
+			{
+				fileBrowser->RefeshDisplay();
+				if (exitReason == EXIT_UNKNOWN && options.GetAutoMountImageName()[0])
+					fileBrowser->ShowMountStatus("Image not found", options.GetAutoMountImageName(), false);
+			}
 
 			while (emulating == IEC_COMMANDS)
 			{
@@ -1294,10 +1364,7 @@ void emulator()
 				fileBrowser->DisplayRoot(); // TO CHECK
 
 			inputMappings->WaitForClearButtons();
-
-#if not defined(EXPERIMENTALZERO)
-			core0RefreshingScreen.Release();
-#endif
+			// No screen-lock release here: this path did not acquire it.
 		}
 	}
 	delete fileBrowser;
@@ -1541,7 +1608,11 @@ static void CheckOptions()
 
 	// Options for the CMD HD emulation itself.
 	piCMDHD.SetForcedDeviceID((u8)options.GetCMDHDDeviceID());
-	ScsiImage::InitCache(options.GetCMDHDCacheMB() * 1024 * 1024);
+	piCMDHD.SetPreloadMB(options.GetCMDHDPreloadMB());
+	piCMDHD.SetEjectLog(options.GetCMDHDEjectLog() != 0);
+	u32 cacheMB = options.GetCMDHDCacheMB();
+	if (cacheMB > 512) cacheMB = 512;
+	ScsiImage::InitCache(cacheMB * 1024 * 1024);
 	EMMCBlockingWaitHook = ServiceIECWhileCardBusy;
 
 	inputMappings->INPUT_BUTTON_ENTER = options.GetButtonEnter();

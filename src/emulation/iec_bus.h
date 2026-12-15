@@ -22,6 +22,7 @@
 #include "defs.h"
 #include "debug.h"
 #include "m6522.h"
+#include "looptiming.h"
 
 #include "rpi-gpio.h"
 #include "rpihardware.h"
@@ -469,6 +470,7 @@ public:
 	static void ReadBrowseMode(void);
 	static void ReadGPIOUserInput(void);
 	static void ReadEmulationModeCMDHD(void);
+	static void ReadBusInputsCMDHD(void);
 
 	static void WaitUntilReset(void)
 	{
@@ -571,23 +573,12 @@ public:
 		RefreshAtnOut();
 	}
 
-	// Sample only DATA and CLOCK from the physical pins right now, skipping
-	// ATN, SRQ, reset and buttons. This is called - event-driven - right
-	// before the CPU's read of U10 ORB is resolved (see PiCMDHD::Read), in
-	// addition to the once-per-loop ReadEmulationModeCMDHD() below, so a
-	// transition that happened on the wire during the current emulated cycle
-	// is visible to that same read instead of only showing up on the next
-	// periodic sample. ATN is deliberately left alone here: its CA1
-	// edge/ATNA-gate handling must stay on the periodic path only, or it can
-	// double-fire - a full periodic-style refresh on every half-cycle was
-	// tried first and broke BASIC LOAD for exactly that reason.
-	//
-	// The cost is that a single LDA ORB can now mix ages: pb0/pb2 come from
-	// this sample while pb7 (ATN in) still holds whatever the last periodic
-	// read saw, up to ~1us earlier. Real hardware takes all three off one pin
-	// snapshot. Testing across GEOS 2.0, GDOS64 and WHEELS has not shown this
-	// biting, but it is the first thing to suspect if an ATN handshake ever
-	// desyncs here.
+	// Legacy port-read sampler, used only when both input-sampling switches
+	// are zero. It uses live output flags and also updates PI_Data/PI_Clock.
+	// The experimental port-read variant instead calls ReadBusInputsCMDHD:
+	// snapshot guards allow released lines to settle, and only the VIA port
+	// inputs change. PI_Data and PI_SRQ must remain a coherent pair from the
+	// full sample for the fast-serial shift register.
 	static inline void SampleIECInsNow(void)
 	{
 		if (!port)
@@ -700,15 +691,79 @@ public:
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Fast Serial
+	// value = true pulls DATA low. The fast serial driver and PB1 both pull
+	// DATA through open collector outputs, so they OR on the wire; assigning
+	// here used to overwrite DataSetToOut and threw PB1's state away while
+	// sending. Pushed to the pin straight away, like PortB_OnPortOut does:
+	// the receiver samples DATA against SRQ's edges, so waiting up to a
+	// microsecond for the periodic refresh moves the sample.
+	//
+	// This supersedes PICMD_FAST_SERIAL_PUSH, which made the push optional.
+	// The transmit timing in PiCMDHD::Update depends on it, so it is no
+	// longer a choice.
 	static inline void SetFastSerialData(bool value)
 	{
-		DataSetToOut = value;
-	}
-	static inline void SetFastSerialSRQ(bool value)
-	{
-		SRQSetToOut = value;
+		bool newValue = VIA_Data || value;
+		if (DataSetToOut == newValue)
+			return;
+		DataSetToOut = newValue;
+		RefreshIECOutsNow();
 	}
 
+	// value = true pulls SRQ low. Pushed to the pin straight away rather than
+	// waiting for the once-per-loop RefreshOutsCMDHD().
+	static inline void SetFastSerialSRQ(bool value)
+	{
+		if (SRQSetToOut == value)
+			return;
+		++srqOutEdges;		// see GetSRQInEdges
+		SRQSetToOut = value;
+		RefreshSRQOutNow();
+	}
+
+	// The drive has turned the fast serial buffer back to input (U10 PB5).
+	// Let go of SRQ and of DATA - only PB1 decides DATA from now on. Without
+	// this both kept the last shifted out bit and clock level, and while
+	// SRQSetToOut is set ReadEmulationModeCMDHD() does not even read the SRQ
+	// pin, so CB1 never saw the host's next fast byte.
+	static inline void EndFastSerialOut(void)
+	{
+		if (SRQSetToOut)
+			++srqOutEdges;		// see GetSRQInEdges
+		SRQSetToOut = false;
+		DataSetToOut = VIA_Data;
+		RefreshIECOutsNow();
+		RefreshSRQOutNow();
+	}
+
+	static inline void RefreshSRQOutNow(void)
+	{
+		if (!splitIECLines)
+			return;		// there is no SRQ output on non split wiring
+		// Same mapping as the periodic path in RefreshOutsCMDHD(): with an
+		// inverting buffer asserting drives the pin high, with a non
+		// inverting one low. Checked to agree for all four combinations.
+		write32((SRQSetToOut == invertIECOutputs) ? ARM_GPIO_GPSET0 : ARM_GPIO_GPCLR0,
+			1u << PIGPIO_OUT_SRQ);
+	}
+
+
+	// SRQ activity, for telling a dead SRQ line from an idle one. Fast serial
+	// needs SRQ in both directions, and on a Pi1541io that is an optional
+	// fifth level-shifter channel (R13/R14/R15/Q5) that most boards shipped
+	// without - hackup's build notes said it was unused, which was true in
+	// 2018 and is not now. An unconnected GPIO 21 floats, and the BCM283x
+	// pulls that pin down, so it reads as permanently asserted and never
+	// produces an edge.
+	//
+	// After a session that actually used the drive: in == 0 means nothing
+	// ever moved SRQ at the Pi, so either the computer never tried fast
+	// serial or the input is not connected. out == 0 means the drive never
+	// drove it. Counted only on a change, so this costs nothing while SRQ
+	// is idle, which on a C64 is always.
+	static inline u32 GetSRQInEdges() { return srqInEdges; }
+	static inline u32 GetSRQOutEdges() { return srqOutEdges; }
+	static inline void ResetSRQActivity() { srqInEdges = 0; srqOutEdges = 0; }
 
 	static inline bool GetPI_SRQ() { return PI_SRQ; }
 	static inline bool GetPI_Atn() { return PI_Atn; }
@@ -830,12 +885,15 @@ private:
 	static bool PI_Data;
 	static bool PI_Clock;
 	static bool PI_SRQ;
+	static u32 srqInEdges;
+	static u32 srqOutEdges;
 	static bool PI_Reset;
 
 	static bool VIA_Atna;
 	static bool VIA_Data;
 	static bool VIA_Clock;
 
+	static bool sampledDataSetToOut, sampledAtnaDataSetToOut, sampledClockSetToOut;
 	static bool DataSetToOut;
 	static bool AtnaDataSetToOut;
 	static bool ClockSetToOut;
