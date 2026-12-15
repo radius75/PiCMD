@@ -40,7 +40,6 @@ extern "C"
 #include "diskio.h"
 #include "emmc.h"
 #include "picmdhd.h"
-<<<<<<< HEAD
 #include "ntpclient.h"
 #include "wifi_sdio.h"
 #include "brcm_chip.h"
@@ -48,12 +47,12 @@ extern "C"
 #include "bcdc.h"
 #include "wpa2.h"
 #include "wifi_data_link.h"
-=======
 #include "looptiming.h"
+
 #if PICMD_LOOP_DIAGNOSTICS && !defined(RPI3)
 #error PICMD_LOOP_DIAGNOSTICS currently supports the Pi 3 timer path only
 #endif
->>>>>>> 06c4baa906bbe8524591ecc52e0fd7ee26f0c48b
+
 #include "scsi.h"
 #include "screen.h"
 #include "filebrowser.h"
@@ -1311,10 +1310,7 @@ void emulator()
 #if not defined(EXPERIMENTALZERO)
 			inputMappings->SetKeyboardBrowseLCDScreen(screenLCD && options.KeyboardBrowseLCDScreen());
 #endif
-<<<<<<< HEAD
 
-=======
->>>>>>> 06c4baa906bbe8524591ecc52e0fd7ee26f0c48b
 			CheckAutoMountImage(exitReason, fileBrowser);
 			bool autoSelected = fileBrowser->SelectionsMade();
 			if (autoSelected)
