@@ -325,11 +325,117 @@ SWAP lamps lighting when the drive has swapped to device 8 or 9, WR PROT
 following the write protect state, and the lamps being used as a binary digit
 display in FPPS mode.
 
+#### ACTIVE reads FAST while the SRQ line is moving
+
+The real CMD HD has no fast serial lamp, and a monochrome panel has no second
+colour to give one, so the ACTIVE lamp changes its **name** instead:
+
+```
+POWER   ACT FAST        <- fast serial in use
+POWER   ACTIVE          <- ordinary transfer
+```
+
+`ACT FAST` is exactly the eight columns of the wide field and `FAST` exactly
+the four of a short tag, so nothing else on the panel moves. Lit or unlit
+still means the ACTIVITY lamp itself, as before - only the wording changes.
+
+It follows edges on the Pi's SRQ pin, counted in both directions: the computer
+clocking a byte into the drive, and the drive clocking one back out. Fast
+serial arrives in short bursts, so the name is held for **half a second** after
+the last edge - otherwise it would flicker past too quickly to read. It is not
+driven by anything inside the emulation, which is what makes it useful: it says
+the wire moved.
+
+That makes it a wiring test as much as an indicator. What you should expect:
+
+| What you see | What it means |
+| --- | --- |
+| `ACT FAST` on a C128 | Fast serial is working. |
+| `ACTIVE` only, on a C128 **with JiffyDOS** | Expected - not a fault. See below. |
+| `ACTIVE` only, on a C128 **without JiffyDOS** | SRQ is not getting through. Most likely the line is not fitted. |
+| `ACTIVE` only, on a C64 | Correct. A C64 has no fast serial at all. |
+
+**JiffyDOS hides this lamp.** JiffyDOS replaces the KERNAL's serial routines
+with its own protocol over CLOCK and DATA and never touches SRQ, and HDOS
+implements JiffyDOS itself - so a JiffyDOS-equipped 128 already loads quickly
+over the ordinary two lines, without fast serial being involved at all. The
+lamp stays `ACTIVE`, correctly. Most JiffyDOS users will therefore never see
+`ACT FAST`, **even with the SRQ line fitted and working perfectly.**
+
+What still shows it is whatever bypasses the KERNAL: **CP/M**, which talks
+burst directly, and software that issues burst commands itself.
+
+So if you are using this lamp to find out whether your SRQ line works, **turn
+JiffyDOS off first** - the same caveat applies to the `SRQ EDGES` count in the
+eject log. With JiffyDOS active, a healthy line and a missing one look
+identical.
+
+**A Pi1541io rev 4 ships with the SRQ channel unpopulated**, so an otherwise
+healthy board will never show `ACT FAST` no matter what you do on the 128 -
+the drive is driving a pin that goes nowhere, and an unconnected GPIO 21 reads
+as a permanently asserted line that never produces an edge. See
+**[Fitting the SRQ line on a Pi1541io](docs/fitting-srq.md)** for the four
+parts and the jumper involved. The drive only drives SRQ at all when
+`splitIECLines = 1`.
+
 On a 128x32 display, or any panel with room for fewer than four text rows,
 the layout falls back to short tags (`PWR ACT ERR WP` / `D8 D9 GEOS`) and the
-track line is dropped.
+track line is dropped. `ACT` becomes `FAST` on that layout for the same reason.
 
 Set `CMDHDLcdLamps = 0` to leave the LCD showing only what Pi1541 showed.
+
+### The clock
+
+The CMD HD has a battery backed RTC-72421 and stamps files with it. A
+Raspberry Pi has no battery backed clock at all, which leaves three separate
+questions: what the drive's clock reads, what it does across a power cycle,
+and what timestamps the files Pi-CMD itself writes to the card.
+
+**What it does now**
+
+- The emulated RTC free runs from the BCM system timer, so once it is right
+  it keeps time while the Pi is powered.
+- Set it the way you would a real drive: the `T-W` commands from BASIC, or
+  whatever your software uses. GEOS and Wheels set it themselves.
+- Setting it writes **`PICMD-RTC.TXT`** in the root of the card, and that is
+  read back at startup. A drive reset does not disturb the clock, matching a
+  real CMD HD's battery backed one.
+- Files Pi-CMD writes to the card - images, `PICMD-EJECT.LOG` - now carry the
+  drive's time. They used to be stamped 1980, because `get_fattime()`
+  returned zero.
+
+**What it is not**
+
+This is not accurate time. It is *the time the drive was last used*, which is
+what you get restoring a saved value with nothing to measure the gap with. If
+the Pi is off for a week the clock resumes a week behind until someone sets it
+again. For file timestamps that beats a fixed date; for anything that cares
+what day it is, it does not.
+
+The save happens when the clock is set and again on eject, both in an idle
+window so a card access never lands mid transfer. Pulling the power loses
+anything since the last of those.
+
+**If you want the real thing: fit an RTC**
+
+The honest fix is the one CMD used - a battery backed clock chip. A DS3231 or
+DS1307 module costs a couple of pounds, runs on the I2C bus that is already
+there for the OLED, needs no network, keeps time while the Pi is off, and
+works on every Pi model. That is the intended direction here, and it is not
+implemented yet.
+
+**Why not WiFi and NTP**
+
+It has been proposed ([#18](https://github.com/xlar54/PiCMD/pull/18)) and the
+work behind it is real, but it is a poor trade for a clock. On a Pi 3 the
+WiFi chip and the SD card **share the Arasan EMMC controller**, so using the
+radio means pointing the storage controller away from the card and back
+again - on a device whose whole job is not losing your disk image. It would
+also be Pi 3 only, needs ~536KB of buffers, and puts your WiFi password in
+plain text on a FAT32 card.
+
+A two pound part on a bus that is already wired does the same job without any
+of that.
 
 ### Swapping device numbers
 
@@ -399,6 +505,7 @@ except the images:
 | `kernel.img` | Pi-CMD |
 | `cmdhd-bootrom.bin` | CMD HD boot ROM (16K, or a 32K dump). **Supply your own** - it is not in this repository. |
 | `options.txt` | Configuration |
+| `PICMD-RTC.TXT` | Written by Pi-CMD: the clock, carried across a power cycle. Delete it to start from the default date. |
 | `cmd-images/*.dhd` | Your images |
 
 Nothing else is needed: no `.dtb`, no kernel command line, no second
