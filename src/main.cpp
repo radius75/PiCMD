@@ -2278,6 +2278,10 @@ extern "C"
 				snprintf(tempBuffer, tempBufferSize, "NTP time fetch failed - using default clock");
 			screen.PrintText(false, 0, y_pos += 16, tempBuffer, ntpOk ? COLOUR_WHITE : COLOUR_RED, COLOUR_BLACK);
 		}
+
+		// Persist successful NTP time only after SD access has been restored.
+		if (rtcSynced)
+			SaveRtcTime();
 #endif
 
 		IEC_Bus::Initialise();

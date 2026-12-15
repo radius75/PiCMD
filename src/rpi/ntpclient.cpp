@@ -692,8 +692,14 @@ bool NtpClient_FetchAndSetTimeOverFrames(PiCMDHD& piCMDHD, const NetFrameIO& io,
 	if (year < 2000) year = 2000;
 	if (year > 2099) year = 2099;
 
-	piCMDHD.rtc.SetDateTime((u8)(year - 2000), (u8)month, (u8)day, weekday,
-		(u8)(secOfDay / 3600), (u8)((secOfDay / 60) % 60), (u8)(secOfDay % 60));
+	if (!piCMDHD.rtc.SetDateTime(
+		(u8)(secOfDay % 60), (u8)((secOfDay / 60) % 60),
+		(u8)(secOfDay / 3600), (u8)day, (u8)month,
+		(u8)(year - 2000), weekday))
+	{
+		s_lastStage = "Invalid RTC date/time";
+		return false;
+	}
 	if (outDateTime)
 	{
 		outDateTime->year = (u16)year;
